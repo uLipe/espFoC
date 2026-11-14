@@ -49,6 +49,7 @@ static const char *TAG = "motor_id";
 /* Above the band the nudge drops to this share: holds the shaft against drag
  * without accelerating it further. */
 #define MID_NUDGE_HI_FRAC 0.4f
+#define MID_ENTRY_FRAC 0.8f
 /*
  * Alignment: field pulled in on θe = 0, then turned one electrical revolution
  * back and one forward, so a rotor parked near the unstable point is dragged
@@ -584,7 +585,8 @@ void esp_foc_motor_id_default_config(esp_foc_motor_id_config_t *cfg)
      * outrunner reads 67-90 k rad/s^2/A. */
     cfg->sensored.k_max = 200000.0f;
     cfg->sensored.k_fallback = (float)CONFIG_ESP_FOC_MOTOR_ID_K_FALLBACK;
-    cfg->sensored.band_lo_hz = 10.0f;
+    /* The entry gate of the two-level K fit this band feeds. */
+    cfg->sensored.band_lo_hz = 40.0f;
     cfg->sensored.band_hi_hz = 80.0f;
     cfg->sensored.nudge_a = 0.20f;
     cfg->sensored.still_hz = 3.0f;
@@ -1038,7 +1040,9 @@ static esp_err_t mech_stage(mid_t *m, uint8_t pass, esp_foc_motor_id_result_t *o
     m->w_ref = 0;
     *k_out = 0.0f;
     if (!bring_band(m)) {
-        return aborted(m) ? ESP_ERR_INVALID_STATE : ESP_ERR_TIMEOUT;
+        const esp_err_t berr = aborted(m) ? ESP_ERR_INVALID_STATE : ESP_ERR_TIMEOUT;
+        emit(m, ESP_FOC_MOTOR_ID_EV_MECH, pass, 0, berr, 0.0f, 0.0f, we_hz(m), 0.0f, NULL);
+        return berr;
     }
     const float we0 = we_hz(m);
 
@@ -1046,6 +1050,10 @@ static esp_err_t mech_stage(mid_t *m, uint8_t pass, esp_foc_motor_id_result_t *o
     esp_foc_mech_id_default_config(&mcfg);
     mcfg.k_max = m->cfg.sensored.k_max;
     mcfg.i_max_a = m->cfg.sensored.i_max_a;
+    /* bring_band stops anywhere in its band, below mech_id's own gate from
+     * rest. That gate is also where a decelerating window closes, so it only
+     * drops as far as the shaft is, less a margin for the fresh read. */
+    mcfg.we_entry_min_hz = fminf(mcfg.we_entry_min_hz, MID_ENTRY_FRAC * fabsf(we0));
     mcfg.pole_pairs = m->cfg.pole_pairs;
     mcfg.psi_f_wb = ((out->valid_mask & ESP_FOC_MOTOR_ID_VALID_PSI_F) != 0u) ? out->psi_f_wb
                                                                              : 0.0f;
