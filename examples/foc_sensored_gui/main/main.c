@@ -709,14 +709,40 @@ static void on_motor_id_event(void *context, const esp_foc_motor_id_event_t *eve
         }
         log_line("ident: %s", esp_foc_motor_id_phase_name(event->phase));
         break;
+    /* One frame per line: the GUI logs show at most 64 characters each. */
+    case ESP_FOC_MOTOR_ID_EV_ATTEMPT:
+        if (event->err != ESP_OK) {
+            log_line("ident: %s leg try %u: %s", event->pass ? "flux" : "standstill",
+                     (unsigned)event->attempt, esp_err_to_name(event->err));
+        }
+        break;
     case ESP_FOC_MOTOR_ID_EV_DIRECTION:
-        log_line("ident: direction pp=%u fm=%.3f/end=%.3f Hz iq=%.3f A offset=%+.3f rad (%s)",
-                 (unsigned)event->pass, (double)event->v[0], (double)event->v[3],
-                 (double)event->v[1], (double)event->v[2], esp_err_to_name(event->err));
+        log_line("dir: pp %u off %+4.0f deg iq* %.2f A fm %+.3f Hz %s", (unsigned)event->pass,
+                 (double)(event->v[2] * DEG_PER_RAD), (double)event->v[1], (double)event->v[0],
+                 (event->err == ESP_OK) ? "ok" : "no");
+        log_line("dir: id %+.2f iq %+.2f A vd %+.2f vq %+.2f V end %+.2f Hz",
+                 (double)event->direction_frame.id_a, (double)event->direction_frame.iq_a,
+                 (double)event->direction_frame.vd_v, (double)event->direction_frame.vq_v,
+                 (double)event->v[3]);
         break;
     case ESP_FOC_MOTOR_ID_EV_MECH:
-        log_line("ident: K %.0f rad/s2/A, J %.2e kg m2", (double)event->v[0],
-                 (double)event->v[3]);
+        log_line("mech %u: K %.0f drag %.2f A at %.0f Hz (%s)", (unsigned)event->pass,
+                 (double)event->v[0], (double)event->v[1], (double)event->v[2],
+                 esp_err_to_name(event->err));
+        break;
+    case ESP_FOC_MOTOR_ID_EV_HOLD:
+        log_line("hold: bw %.1f Hz kp %.2e ki %.2e noise %.1f", (double)event->v[1],
+                 (double)event->v[2], (double)event->v[3], (double)event->v[0]);
+        break;
+    case ESP_FOC_MOTOR_ID_EV_ANGLE_POINT:
+        log_line("angle %u: %+4.0f Hz err %+.3f rad iq %+.2f A%s", (unsigned)event->pass,
+                 (double)event->v[0], (double)event->v[1], (double)event->v[3],
+                 (event->err == ESP_OK) ? "" : " drop");
+        break;
+    case ESP_FOC_MOTOR_ID_EV_ANGLE_FIT:
+        log_line("fit %u: d0 %+.3f rad tau %+.0f us rms %.3f %s", (unsigned)event->pass,
+                 (double)event->v[0], (double)(event->v[1] * 1.0e6f), (double)event->v[2],
+                 (event->err == ESP_OK) ? "ok" : "refused");
         break;
     default:
         break;
