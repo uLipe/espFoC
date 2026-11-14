@@ -81,6 +81,20 @@
 /* Up to six passes of two-turn sweeps each way at 0.25 rev/s, plus rests. */
 #define COGGING_LEARN_TIMEOUT_MS 150000u
 
+/* Seating the quadrature counter before each start. The well current is at
+ * least this share of i_max: the field torque has to beat the cogging and the
+ * friction, or the rotor stays where it was and the zero lands off the well. */
+#define SEAT_I_FRAC 0.67f
+#define SEAT_SWEEP_MS 1500u /* one electrical revolution */
+#define SEAT_PULL_IN_MS 300u
+#define SEAT_V_MAX 1.5f
+#define SEAT_V_PER_A 0.005f /* voltage step per A of current error, every 1 ms */
+#define SEAT_TRIP_A 2.5f
+/* Encoder travel per sweep [electrical revolutions] that proves the rotor
+ * followed the field. */
+#define SEAT_TRAVEL_MIN 0.7f
+#define SEAT_TRAVEL_MAX 1.3f
+
 #define CONSOLE_UART CONFIG_ESP_CONSOLE_UART_NUM
 /* Frames are queued here, so an event callback on the controller's task
  * never waits on the wire. */
@@ -809,32 +823,16 @@ static void rotate_cogging(int shift)
     memcpy(record.cog.table, rotated, sizeof(record.cog.table));
 }
 
-/*
- * PCNT starts at 0 on this boot, wherever the shaft happens to be. The saved
- * park offset and cogging bins were learned on the previous count, so closing
- * the loop on them is positive feedback: one turn, then the overspeed trip.
- * A short d-axis hold measures the new electrical angle and slides the table
- * by the same mechanical delta. An absolute encoder keeps its zero.
- */
-static esp_err_t seat_incremental_frame(bool *did)
-{
-    *did = false;
 #ifdef CONFIG_EXAMPLE_ROTOR_SENSOR_QUADRATURE
-    if (frame_seated) {
-        return ESP_OK;
-    }
-    const unsigned pp = controller_config.pole_pairs;
-    if ((pp == 0u) || !(controller_config.rs_ohm > 0.0f)) {
-        return ESP_ERR_INVALID_STATE;
-    }
+typedef struct {
+    float volts;
+    float i_target;
+    float i_sum;
+    uint32_t n;
+} seat_t;
 
-    float volts = 0.7f * controller_config.rs_ohm + record.plant.v_deadzone_v;
-    if (volts < 0.4f) {
-        volts = 0.4f;
-    }
-    if (volts > 1.5f) {
-        volts = 1.5f;
-    }
+static void seat_drive(float theta_e, float volts)
+{
     q16_t s;
     q16_t c;
     q16_t alpha;
@@ -842,14 +840,127 @@ static esp_err_t seat_incremental_frame(bool *did)
     q16_t du;
     q16_t dv;
     q16_t dw;
-    esp_foc_sincos(0, &s, &c);
+    esp_foc_sincos(q16_from_float(wrap_pi(theta_e)), &s, &c);
     esp_foc_inv_park(s, c, q16_from_float(volts / DC_LINK_VOLTS), 0, &alpha, &beta);
     esp_foc_svm(alpha, beta, &du, &dv, &dw);
+    inverter->set_duties(inverter, du, dv, dw);
+}
 
+static float seat_current(void)
+{
+    q16_t iu;
+    q16_t iv;
+    q16_t iw;
+    q16_t ia;
+    q16_t ib;
+    inverter->fetch_currents(inverter, &iu, &iv, &iw);
+    esp_foc_clarke(iu, iv, iw, &ia, &ib);
+    return hypotf(q16_to_float(ia), q16_to_float(ib));
+}
+
+/* The controller's PWM hook keeps fetching the encoder while it is idle, so a
+ * second fetch from this task would race it; the snapshot is enough. */
+static esp_foc_rotor_state_t seat_rotor(void)
+{
+    esp_foc_rotor_state_t st;
+    esp_foc_rotor_sensor_snapshot(encoder, &st);
+    return st;
+}
+
+/* One 1 ms step of the field at theta_f [rad elec], current held at the
+ * target. False on overcurrent. */
+static bool seat_step(seat_t *seat, float theta_f)
+{
+    seat_drive(theta_f, seat->volts);
+    esp_foc_sleep_ms(1);
+    const float i = seat_current();
+    if (i > SEAT_TRIP_A) {
+        log_line("seat: current %.2f A, bridge off", (double)i);
+        return false;
+    }
+    seat->volts += SEAT_V_PER_A * (seat->i_target - i);
+    seat->volts = fminf(fmaxf(seat->volts, 0.0f), SEAT_V_MAX);
+    seat->i_sum += i;
+    seat->n++;
+    return true;
+}
+
+/* Field from `from` to `to` [rad elec]. Returns the encoder travel
+ * [electrical revolutions], NAN on overcurrent. */
+static float seat_sweep(seat_t *seat, float from, float to, uint32_t ms)
+{
+    float th_prev = q16_to_float(seat_rotor().theta_e);
+    float travel = 0.0f;
+
+    for (uint32_t k = 1u; k <= ms; k++) {
+        if (!seat_step(seat, from + (to - from) * (float)k / (float)ms)) {
+            return NAN;
+        }
+        const float th = q16_to_float(seat_rotor().theta_e);
+        travel += wrap_pi(th - th_prev);
+        th_prev = th;
+    }
+    return travel / TWO_PI;
+}
+
+/* One electrical revolution each way, ending on theta_e = 0 from below like
+ * the phase map's sweep. Refuses a rotor that did not follow. */
+static esp_err_t seat_follow(seat_t *seat)
+{
+    float back = NAN;
+    float fwd = NAN;
+    if (!isnan(seat_sweep(seat, 0.0f, 0.0f, SEAT_PULL_IN_MS))) {
+        back = seat_sweep(seat, 0.0f, -TWO_PI, SEAT_SWEEP_MS);
+    }
+    if (!isnan(back)) {
+        fwd = seat_sweep(seat, -TWO_PI, 0.0f, SEAT_SWEEP_MS);
+    }
+    if (isnan(fwd)) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    log_line("seat: rotor %+.2f / %+.2f rev elec, I %.2f A", (double)back, (double)fwd,
+             (double)(seat->i_sum / (float)seat->n));
+    if ((-back < SEAT_TRAVEL_MIN) || (-back > SEAT_TRAVEL_MAX) || (fwd < SEAT_TRAVEL_MIN) ||
+        (fwd > SEAT_TRAVEL_MAX)) {
+        return ESP_ERR_INVALID_RESPONSE;
+    }
+    return ESP_OK;
+}
+
+/* Field held on theta_e = 0 until the shaft rests, with the phase map's
+ * stillness window. */
+static esp_err_t seat_still(seat_t *seat)
+{
+    const float tol = (float)CONFIG_ESP_FOC_PHASE_DISCOVER_STILL_TOL_MRAD * 1.0e-3f;
+    float ref = q16_to_float(seat_rotor().theta_m);
+    uint32_t calm = 0u;
+
+    for (uint32_t t = 0u; calm < CONFIG_ESP_FOC_PHASE_DISCOVER_STILL_CALM_MS; t++) {
+        if (t >= CONFIG_ESP_FOC_PHASE_DISCOVER_STILL_TIMEOUT_MS) {
+            log_line("seat: shaft did not settle in the well, start refused");
+            return ESP_ERR_TIMEOUT;
+        }
+        if (!seat_step(seat, 0.0f)) {
+            return ESP_ERR_INVALID_RESPONSE;
+        }
+        const float th = q16_to_float(seat_rotor().theta_m);
+        if (fabsf(wrap_pi(th - ref)) > tol) {
+            ref = th;
+            calm = 0u;
+        } else {
+            calm++;
+        }
+    }
+    return ESP_OK;
+}
+
+static esp_err_t seat_bridge_on(void)
+{
     if (inverter->is_faulted(inverter)) {
         (void)inverter->clear_fault(inverter);
     }
-    /* The sensored DMA hook clears the flag calibrate waits on. */
+    /* The sensored DMA hook clears the flag calibrate waits on; the start
+     * installs it again. */
     inverter->set_dma_callback(inverter, NULL, NULL);
     esp_err_t err = inverter->enable(inverter);
     if (err != ESP_OK) {
@@ -858,81 +969,107 @@ static esp_err_t seat_incremental_frame(bool *did)
     }
     inverter->set_sense_watchdog(inverter, false);
     inverter->calibrate_currents(inverter, 32);
-    inverter->set_duties(inverter, du, dv, dw);
+    return ESP_OK;
+}
 
-    float i_hold = 0.0f;
-    for (int n = 0; n < 12; n++) {
-        q16_t iu;
-        q16_t iv;
-        q16_t iw;
-        q16_t ia;
-        q16_t ib;
-        esp_foc_sleep_ms(50);
-        inverter->fetch_currents(inverter, &iu, &iv, &iw);
-        esp_foc_clarke(iu, iv, iw, &ia, &ib);
-        i_hold = hypotf(q16_to_float(ia), q16_to_float(ib));
-        if (i_hold > 2.5f) {
-            inverter->disable(inverter);
-            log_line("seat: current %.2f A, bridge off", (double)i_hold);
-            return ESP_ERR_INVALID_RESPONSE;
-        }
-    }
-    if (inverter->is_faulted(inverter)) {
-        inverter->disable(inverter);
+static esp_err_t seat_bridge_off(void)
+{
+    const bool faulted = inverter->is_faulted(inverter);
+    inverter->disable(inverter);
+    if (faulted) {
         (void)inverter->clear_fault(inverter);
         log_line("seat: inverter fault, bridge off");
         return ESP_ERR_INVALID_STATE;
     }
+    return ESP_OK;
+}
 
-    esp_foc_rotor_sensor_fetch(encoder);
-    esp_foc_rotor_state_t st;
-    esp_foc_rotor_sensor_snapshot(encoder, &st);
-    inverter->disable(inverter);
+/* Zeroes the counter on the theta_e = 0 well with the field still on, as the
+ * phase map did. Writes where that well sat in the previous count [rad mech]. */
+static esp_err_t seat_align(float *theta_m_old)
+{
+    const float i_max = controller_config.i_max_a;
+    seat_t seat = {
+        .volts = 0.7f * controller_config.rs_ohm + record.plant.v_deadzone_v,
+        .i_target = fmaxf(q16_to_float(record.map.result.sensor_well_i), SEAT_I_FRAC * i_max),
+    };
+    seat.volts = fminf(fmaxf(seat.volts, 0.4f), SEAT_V_MAX);
+    seat.i_target = fminf(seat.i_target, i_max);
 
-    const float w_m = fabsf(q16_to_float(st.omega_m));
-    if ((i_hold < 0.15f) || (w_m > 3.0f)) {
-        log_line("seat: did not settle, I %.2f A, wm %.2f rad/s", (double)i_hold,
-                 (double)w_m);
-        return ESP_ERR_INVALID_RESPONSE;
-    }
-
-    const float th_e = q16_to_float(st.theta_e);
-    const float old_off = controller_config.park_offset_rad;
-    const float new_off = wrap_pi(-th_e);
-    const bool have_cog = (steps_done & (1u << STEP_COG)) != 0u;
-    int shift = 0;
-    if (have_cog) {
-        const float dmech = wrap_pi(th_e + old_off) / (float)pp;
-        shift = (int)lroundf(dmech / TWO_PI * (float)CONFIG_ESP_FOC_SD_COG_BINS);
-        rotate_cogging(shift);
-    }
-    record.plant.park_offset_rad = new_off;
-    log_line("seat: park %+.3f -> %+.3f rad, cog %+d, I %.2f A", (double)old_off,
-             (double)new_off, shift, (double)i_hold);
-
-    const uint8_t mode = active_mode;
-    esp_foc_sensored_deinit(MOTOR_AXIS);
-    controller_ready = false;
-    err = apply_plant();
-    active_mode = mode;
+    esp_err_t err = seat_bridge_on();
     if (err != ESP_OK) {
-        record.plant.park_offset_rad = old_off;
-        if (have_cog) {
-            rotate_cogging(-shift);
-        }
         return err;
     }
-    if (have_cog) {
+    err = seat_follow(&seat);
+    if ((err == ESP_ERR_INVALID_RESPONSE) && (seat.i_target < i_max)) {
+        /* Cogging plus friction can outpull the lower current. */
+        seat.i_target = i_max;
+        seat.i_sum = 0.0f;
+        seat.n = 0u;
+        err = seat_follow(&seat);
+    }
+    if (err == ESP_ERR_INVALID_RESPONSE) {
+        log_line("seat: rotor did not follow the field (want -1 / +1), start refused");
+    }
+    if (err == ESP_OK) {
+        err = seat_still(&seat);
+    }
+    if (err == ESP_OK) {
+        *theta_m_old = q16_to_float(seat_rotor().theta_m);
+        err = esp_foc_rotor_sensor_calibrate_offset(encoder,
+                                                    CONFIG_ESP_FOC_PHASE_DISCOVER_ZERO_SAMPLES);
+        if (err != ESP_OK) {
+            log_line("seat: counter not zeroed (%s)", esp_err_to_name(err));
+        }
+    }
+    const esp_err_t off = seat_bridge_off();
+    return (err != ESP_OK) ? err : off;
+}
+#endif
+
+/*
+ * PCNT starts at 0 on every boot, wherever the shaft happens to be, while the
+ * identification and the cogging bins were measured on the count the phase
+ * map zeroed. Closing the loop on another count puts the current off the q
+ * axis by an arbitrary angle: no torque near 90 deg, positive feedback past
+ * it. Every start zeroes the count again on the same kind of well, so the
+ * saved plant applies as is. An absolute encoder keeps its zero.
+ */
+static esp_err_t seat_incremental_frame(bool *did)
+{
+    *did = false;
+#ifdef CONFIG_EXAMPLE_ROTOR_SENSOR_QUADRATURE
+    if (!(controller_config.rs_ohm > 0.0f)) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    const bool same_count = frame_seated;
+    frame_seated = false;
+    float theta_m_old = 0.0f;
+    esp_err_t err = seat_align(&theta_m_old);
+    if (err != ESP_OK) {
+        return err;
+    }
+
+    /* Within a boot the previous count is the table's frame, so the bins move
+     * with the zero. After a boot only the well is known: the table lines up
+     * to one electrical period, which the ideal cogging repeats over. */
+    int shift = 0;
+    if (same_count && ((steps_done & (1u << STEP_COG)) != 0u)) {
+        shift = -(int)lroundf(theta_m_old / TWO_PI * (float)CONFIG_ESP_FOC_SD_COG_BINS);
+        rotate_cogging(shift);
         err = apply_cogging();
         if (err != ESP_OK) {
-            record.plant.park_offset_rad = old_off;
             rotate_cogging(-shift);
-            esp_foc_sensored_deinit(MOTOR_AXIS);
-            controller_ready = false;
-            (void)apply_plant();
-            active_mode = mode;
             return err;
         }
+    }
+    log_line("seat: counter zeroed on the well, %+.1f deg from the previous zero, cog %+d",
+             (double)(theta_m_old * DEG_PER_RAD), shift);
+    if (same_count) {
+        /* Both zeros sit on a theta_e = 0 well; what is left is how far the
+         * count slipped while it was in use. */
+        const float slip = wrap_pi(theta_m_old * (float)controller_config.pole_pairs);
+        log_line("seat: previous count was %+.0f deg elec off the well", (double)(slip * DEG_PER_RAD));
     }
     frame_seated = true;
     *did = true;
