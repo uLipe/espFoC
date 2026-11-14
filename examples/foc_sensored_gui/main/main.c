@@ -1478,7 +1478,10 @@ static void handle_command(uint8_t type, const uint8_t *payload, uint8_t len)
             }
             if ((err == ESP_OK) && (was != ESP_FOC_SD_MODE_POSITION) &&
                 (active_mode == ESP_FOC_SD_MODE_POSITION)) {
-                fold_turns();
+                /* Position is measured from where the shaft entered it, not
+                 * from the turns the other modes ran up. */
+                turns_folded = 0;
+                err = esp_foc_sensored_set_origin(MOTOR_AXIS);
             }
         } else if (esp_foc_sensored_get_state(MOTOR_AXIS) == ESP_FOC_SD_STATE_IDLE) {
             /* After a STOP: start the controller again, straight in this mode. */

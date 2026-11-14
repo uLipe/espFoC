@@ -1227,19 +1227,26 @@ ApplicationWindow {
 
                     readonly property real observerMin: backend.mode === 0 ? backend.minIq
                                                                            : backend.minRpm
+                    // The position window only moves when the user edits it.
+                    property int fieldMode: 2
+                    property string positionMin: "-360"
+                    property string positionMax: "360"
 
                     function resetFields(m) {
-                        // Torque and speed start at zero, position starts
-                        // where the shaft is, so a mode change never jumps.
-                        // Sensorless starts at the observer's minimum: any
-                        // less and the board would not launch.
+                        // Torque and speed start at zero. The board zeroes
+                        // the angle when it enters position; already in it,
+                        // the shaft stays where it is. The last TEL still
+                        // carries the turns of the previous mode, so it only
+                        // counts in the second case. Sensorless starts at
+                        // the observer's minimum: any less and the board
+                        // would not launch.
                         reverse.checked = false
+                        fieldMode = m
                         const decimals = m === 0 ? 2 : 0
                         if (m === 2) {
-                            const here = backend.measured[3]
-                            minField.text = Math.round(here - 360)
-                            maxField.text = Math.round(here + 360)
-                            slider.value = here
+                            minField.text = positionMin
+                            maxField.text = positionMax
+                            slider.value = backend.mode === 2 ? backend.measured[3] : 0
                         } else {
                             const low = backend.sensorless ? (m === 0 ? backend.minIq : backend.minRpm) : 0
                             minField.text = low.toFixed(decimals)
@@ -1265,12 +1272,14 @@ ApplicationWindow {
                             TextField {
                                 id: minField; Layout.preferredWidth: 80; text: "-360"
                                 validator: DoubleValidator {}
+                                onEditingFinished: if (control.fieldMode === 2) control.positionMin = text
                             }
                             Item { Layout.fillWidth: true }
                             Label { text: "max"; color: win.dim }
                             TextField {
                                 id: maxField; Layout.preferredWidth: 80; text: "360"
                                 validator: DoubleValidator {}
+                                onEditingFinished: if (control.fieldMode === 2) control.positionMax = text
                             }
                         }
                         Slider {
