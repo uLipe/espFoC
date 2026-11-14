@@ -170,7 +170,16 @@ the wiring, not only the motor.
 
 With a sensor, after the electrical legs:
 
-1. **Direction (`direction`).** At each current, the electrical offset tries
+1. **Direction (`direction`).** First an open-loop alignment: a d-axis field
+   pulls the rotor onto θe = 0, turns one electrical revolution back and one
+   forward, and holds until the shaft is still. Each sweep must read 0.7 to
+   1.3 electrical revolutions on the sensor; the current starts at
+   `iq_dir_a` and doubles up to `i_max_a` until the rotor follows, and travel
+   of the wrong sign (a reversed sensor) fails the stage at once. Where the
+   sensor reads the rotor is `well_theta_e_rad`, and every offset after it is
+   taken from there: an incremental count that restarted at boot or slipped
+   during the flux leg does not leave the frame off by an arbitrary angle.
+   Then, at each current, the electrical offset tries
    0°, +90°, -90° and 180° for the measured pole count, the configured count
    and its ±1 neighbours before +Iq doubles. The signed window travel must
    reach `fm_min_hz` (0.05 Hz, about 9 deg over the 500 ms window). The
@@ -196,11 +205,18 @@ With a sensor, after the electrical legs:
    it finds the angle that would put the back-EMF exactly on +q, which is the
    Park error at that speed. A straight-line fit `e = d0 + τ·ω` gives the
    offset `d0` and the delay `τ`. Two passes run: the second measures what is
-   left on the corrected angle and adds it. A fit outside `d0_max_rad` (60°) or
-   `tau_max_s` (2 ms) is not applied.
+   left on the corrected angle and adds it. A fit outside `d0_max_rad` (60°
+   from the alignment well) or `tau_max_s` (2 ms) is not applied, and the
+   identification goes on without it.
 4. **Mechanical plant again (`mech`, second pass).** Torque per amp scales with
    the cosine of the Park error, so K measured on the uncorrected angle is too
-   low. It is measured again on the corrected angle.
+   low. The alignment runs again, since the probe turned the shaft many times,
+   and K is measured on the corrected angle from that well. A well more than
+   0.2 rad from the first one means the sensor lost counts under the probe, so
+   the fit describes no single frame. Then, or if the alignment or this pass
+   fails short of a fault, the correction is withdrawn
+   (`ESP_FOC_MOTOR_ID_VALID_PARK` cleared, the direction offset restored) and
+   the first-pass K stands.
 
 J is then computed as `1.5 · pp² · ψ / K`. In sensored mode a failed flux leg
 is not fatal: ψ is then taken from the back-EMF the Park-angle probe reads.
@@ -288,8 +304,11 @@ carries diagnostic fields: the probe frequency, current and voltage
 (`probe_hz`, `probe_i_ma`, `probe_v_mv`), the coarse probe (`coarse`), the
 delay used (`lag_samples`), the terminal currents (`terminal_ma`), the K
 measured before angle correction (`k_raw_rad_s2_per_a`), the current that
-held the probe speed (`drag_a`) and the residual of the angle fit
-(`park_fit_rms_rad`).
+held the probe speed (`drag_a`), the residual of the angle fit
+(`park_fit_rms_rad`) and where the sensor read the alignment well
+(`well_theta_e_rad`). `park_offset_rad` is on the sensor's frame as the run
+found it; an application that zeroes an incremental count on the same kind of
+well before each start uses `park_offset_rad + well_theta_e_rad`.
 
 On error, `failed_at` names the stage that failed; print it with
 `esp_foc_motor_id_phase_name()`. A plausibility refusal is reported at
@@ -322,7 +341,8 @@ static void on_id_event(void *ctx, const esp_foc_motor_id_event_t *e)
 | `ESP_FOC_MOTOR_ID_EV_MECH` | `pass` 0 raw / 1 corrected, `err`; `v[0]` K, `v[1]` drag A, `v[2]` electrical Hz at entry, `v[3]` J. |
 | `ESP_FOC_MOTOR_ID_EV_HOLD` | Speed hold designed: `v[0]` speed noise, `v[1]` bandwidth Hz, `v[2]` Kp, `v[3]` Ki. |
 | `ESP_FOC_MOTOR_ID_EV_ANGLE_POINT` | One speed point: `v[0]` electrical Hz, `v[1]` Park error rad, `v[2]` ψ, `v[3]` iq. |
-| `ESP_FOC_MOTOR_ID_EV_ANGLE_FIT` | One fit pass: `err`, `v[0]` d0 rad, `v[1]` τ s, `v[2]` fit RMS rad, `v[3]` ψ. |
+| `ESP_FOC_MOTOR_ID_EV_ANGLE_FIT` | One fit pass: `err`, `v[0]` d0 rad from the well, `v[1]` τ s, `v[2]` fit RMS rad, `v[3]` ψ. |
+| `ESP_FOC_MOTOR_ID_EV_ALIGN` | One alignment try: `pass` 0 before direction / 1 before the second `mech`, `attempt`, `err`; `v[0]` `well_theta_e_rad`, `v[1]` / `v[2]` backward / forward sensor travel in electrical revolutions, `v[3]` current A. |
 
 ### Feeding the result into a stack
 

@@ -32,16 +32,20 @@ extern "C" {
  * - **Sensorless** (rotor NULL): standstill impedance probes (R, L, sense
  *   delay, dead zone, current-loop gains), then an I-f flux leg on the known
  *   plant for psi_f. Everything a sensorless observer needs.
- * - **Sensored**: the same electrical stages, then on the encoder angle a +Iq
- *   direction check, the mechanical plant (K, J), a Park-angle probe that fits
- *   the encoder offset and latency (e = d0 + tau·ω) under an internal speed
- *   hold, and the mechanical plant again on the compensated angle, since K
- *   scales with cos of the Park error. What the application does with angle
- *   and speed afterwards is its own business.
+ * - **Sensored**: the same electrical stages, then an open-loop alignment that
+ *   reads where the encoder sits on the θe = 0 well, and on the encoder angle
+ *   a +Iq direction check, the mechanical plant (K, J), a Park-angle probe
+ *   that fits the encoder offset and latency (e = d0 + tau·ω) under an
+ *   internal speed hold, and the mechanical plant again on the compensated
+ *   angle, since K scales with cos of the Park error. What the application
+ *   does with angle and speed afterwards is its own business.
  *
  * Each electrical leg is retried and checked for plausibility inside the
  * block. In sensored mode a failed flux leg is not fatal: psi_f is then taken
- * from the back-EMF the angle probe reads on the encoder frame.
+ * from the back-EMF the angle probe reads on the encoder frame. Neither is a
+ * refused angle fit, a well that moved under the probe, nor a second
+ * mechanical pass that fails: the compensation is then withdrawn (no
+ * ESP_FOC_MOTOR_ID_VALID_PARK) and the raw K stands.
  *
  * # Discover the phase map first
  *
@@ -49,8 +53,10 @@ extern "C" {
  * and reconnected. Every measurement here is taken in the dq frame the map
  * defines: a wrong permutation puts the excitation somewhere other than the
  * axis it names, and the impedance comes back plausible and wrong. This bench
- * read 8.3 ohm for a 2.2 ohm winding that way. With a rotor, the encoder zero
- * and direction it sets are what the sensored stages spin on.
+ * read 8.3 ohm for a 2.2 ohm winding that way. With a rotor, the encoder
+ * direction it sets is what the sensored stages spin on. The zero need not
+ * survive: the alignment re-finds the well, so an incremental count that
+ * restarted or slipped since discovery is measured, not trusted.
  *
  * # Thermal drift
  *
@@ -146,6 +152,10 @@ typedef struct {
     /** Add to the encoder θe: θ_park = θe + park_offset_rad + ω_e·park_lead_s. */
     float park_offset_rad;
     float park_lead_s;
+    /** Encoder θe, less the field angle, where the last alignment held the
+     *  rotor on the θe = 0 well. park_offset_rad + well_theta_e_rad is the
+     *  offset for the same encoder zeroed on that well. */
+    float well_theta_e_rad;
     /** Residual of the last angle fit, rad. */
     float park_fit_rms_rad;
 
@@ -172,8 +182,14 @@ typedef enum {
     /** @c pass, v[0] ω_e Hz, v[1] Park error rad, v[2] psi Wb, v[3] iq A. */
     ESP_FOC_MOTOR_ID_EV_ANGLE_POINT,
     /** @c pass, @c err (ESP_OK applied, ESP_ERR_INVALID_RESPONSE refused);
-     *  v[0] d0 rad, v[1] tau s, v[2] fit rms rad (this pass), v[3] psi Wb. */
+     *  v[0] d0 rad from the well, v[1] tau s, v[2] fit rms rad (this pass),
+     *  v[3] psi Wb. */
     ESP_FOC_MOTOR_ID_EV_ANGLE_FIT,
+    /** @c pass 0 before the direction check / 1 before the compensated
+     *  mechanical pass, @c attempt, @c err; v[0] well_theta_e_rad, v[1] and
+     *  v[2] encoder travel of the backward and forward sweep in electrical
+     *  revolutions (−1 and +1 when the rotor follows), v[3] the current A. */
+    ESP_FOC_MOTOR_ID_EV_ALIGN,
 } esp_foc_motor_id_ev_t;
 
 typedef enum {
@@ -212,8 +228,9 @@ typedef struct {
     float pll_zeta;
     /** Current-loop bandwidth while spinning on the encoder. */
     float i_bw_hz;
-    /** Starting +Iq of the direction check. Doubled until the shaft reaches
-     *  fm_min_hz or i_max_a, and never above the inverter current limit. */
+    /** Starting +Iq of the direction check, and starting Id of the alignment.
+     *  Doubled until the shaft reaches fm_min_hz (follows the field) or
+     *  i_max_a, and never above the inverter current limit. */
     float iq_dir_a;
     uint32_t dir_ramp_ms;
     float fm_min_hz;

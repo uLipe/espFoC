@@ -18,7 +18,7 @@
 #include "espFoC/osal/esp_foc_osal.h"
 #include "mock_pmsm_inverter.h"
 
-#define EV_COUNT (ESP_FOC_MOTOR_ID_EV_ANGLE_FIT + 1)
+#define EV_COUNT (ESP_FOC_MOTOR_ID_EV_ALIGN + 1)
 
 static mock_pmsm_t s_m;
 static mock_pmsm_rotor_t s_rot;
@@ -216,10 +216,12 @@ TEST_CASE("motor_id sensorless identifies R, L and psi and releases the inverter
     assert_released();
 }
 
-TEST_CASE("motor_id sensored fits the encoder offset and measures K",
+/* The offset is past the ±90° direction search and the d0 gate: only the
+ * alignment brings an encoder zeroed that far from the well inside them. */
+TEST_CASE("motor_id sensored re-finds the encoder zero and measures K",
           "[espFoC][motor_id_run]")
 {
-    const float offset = 0.35f;
+    const float offset = 2.5f;
     plant_up(offset);
     esp_foc_motor_id_config_t c;
     esp_foc_motor_id_result_t r;
@@ -228,14 +230,14 @@ TEST_CASE("motor_id sensored fits the encoder offset and measures K",
     const esp_err_t err = esp_foc_motor_id_run(&s_m.base, &s_rot.base, &c, &r);
     const float k_true = 1.5f * (float)(k_plant.pp * k_plant.pp) * k_plant.psi / k_plant.j;
     printf("motor_id sensored err=%d %.1f s R=%.3f L=%.1f uH psi=%.2f mWb dir=%.2f Hz "
-           "K=%.0f (raw %.0f, true %.0f) J=%.2e d0=%+.3f rad tau=%+.1f us rms=%.3f "
-           "mask=0x%lx failed_at=%s fetches=%d\n",
+           "K=%.0f (raw %.0f, true %.0f) J=%.2e well=%+.3f d0=%+.3f rad tau=%+.1f us "
+           "rms=%.3f mask=0x%lx failed_at=%s fetches=%d\n",
            (int)err, (double)(esp_foc_now_us() - t0) * 1e-6, (double)r.r_loop_ohm,
            (double)(r.ls_h * 1e6f), (double)(r.psi_f_wb * 1e3f), (double)r.dir_fm_hz,
            (double)r.k_rad_s2_per_a, (double)r.k_raw_rad_s2_per_a, (double)k_true,
-           (double)r.j_kgm2, (double)r.park_offset_rad, (double)(r.park_lead_s * 1e6f),
-           (double)r.park_fit_rms_rad, (unsigned long)r.valid_mask,
-           esp_foc_motor_id_phase_name(r.failed_at), s_rot.n_fetch);
+           (double)r.j_kgm2, (double)r.well_theta_e_rad, (double)r.park_offset_rad,
+           (double)(r.park_lead_s * 1e6f), (double)r.park_fit_rms_rad,
+           (unsigned long)r.valid_mask, esp_foc_motor_id_phase_name(r.failed_at), s_rot.n_fetch);
     mock_pmsm_stop();
 
     TEST_ASSERT_EQUAL(ESP_OK, err);
@@ -244,8 +246,12 @@ TEST_CASE("motor_id sensored fits the encoder offset and measures K",
                           ESP_FOC_MOTOR_ID_VALID_J | ESP_FOC_MOTOR_ID_VALID_PARK;
     TEST_ASSERT_EQUAL_HEX32(want, r.valid_mask & want);
     TEST_ASSERT_TRUE(r.dir_fm_hz > c.sensored.fm_min_hz);
-    /* The encoder reads θ + offset, so Park must add -offset. */
+    /* The encoder reads θ + offset, so Park must add -offset; the well is
+     * where friction let the field park the rotor, near the offset. */
     TEST_ASSERT_FLOAT_WITHIN(0.10f, -offset, r.park_offset_rad);
+    TEST_ASSERT_FLOAT_WITHIN(0.25f, offset, r.well_theta_e_rad);
+    TEST_ASSERT_EQUAL(ESP_OK, s_ev.last[ESP_FOC_MOTOR_ID_EV_ALIGN].err);
+    TEST_ASSERT_EQUAL(1, s_ev.last[ESP_FOC_MOTOR_ID_EV_ALIGN].pass);
     TEST_ASSERT_TRUE(fabsf(r.park_lead_s) < c.sensored.tau_max_s);
     TEST_ASSERT_FLOAT_WITHIN(0.35f * k_true, k_true, r.k_rad_s2_per_a);
     TEST_ASSERT_FLOAT_WITHIN(0.50f * k_plant.j, k_plant.j, r.j_kgm2);

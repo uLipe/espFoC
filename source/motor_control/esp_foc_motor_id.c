@@ -49,7 +49,20 @@ static const char *TAG = "motor_id";
 /* Above the band the nudge drops to this share: holds the shaft against drag
  * without accelerating it further. */
 #define MID_NUDGE_HI_FRAC 0.4f
+/*
+ * Alignment: field pulled in on θe = 0, then turned one electrical revolution
+ * back and one forward, so a rotor parked near the unstable point is dragged
+ * in from the same side whatever its start. Each sweep must read this much
+ * encoder travel, in electrical revolutions.
+ */
+#define MID_ALIGN_PULL_MS 300u
+#define MID_ALIGN_SWEEP_MS 750u
+#define MID_ALIGN_TRAVEL_MIN 0.7f
+#define MID_ALIGN_TRAVEL_MAX 1.3f
 #define MID_ANGLE_PTS 8
+/* Wells repeat to a few degrees on a count that keeps every edge. Past this
+ * the frame moved under the probe, and its fit describes no frame at all. */
+#define MID_WELL_DRIFT_MAX 0.2f
 /*
  * Ripple sums are of the deviation from the first sample of the window,
  * shifted down before squaring: a window drifting to a stop at ~300 Hz elec
@@ -66,6 +79,13 @@ typedef struct {
     esp_foc_pi_q32_t pi;
     q16_t u_lim;
 } mid_hold_t;
+
+/* Rotor snapshot at the well and the field angle that held it there. */
+typedef struct {
+    q16_t theta_e;
+    q16_t theta_m;
+    q16_t theta_ol;
+} mid_well_t;
 
 typedef struct {
     esp_foc_inverter_t *inv;
@@ -123,6 +143,9 @@ typedef struct {
     float dir_iq;
     float dir_vd;
     float dir_vq;
+    mid_well_t well;
+    /* Offset the direction check kept, from the well. */
+    float dir_rel;
 
     esp_foc_ripple_t rip;
 
@@ -860,6 +883,104 @@ static bool wait_still(mid_t *m)
     return false;
 }
 
+/* Field at id_ref turned turns_e electrical revolutions over ms; returns the
+ * travel the encoder read, electrical revolutions. */
+static float sweep_field(mid_t *m, float turns_e, uint32_t ms)
+{
+    esp_foc_critical_enter();
+    m->th_m_acc = 0;
+    m->meas_on = true;
+    esp_foc_critical_leave();
+    m->dth = q16_angle_step_hz(q16_from_float(turns_e * 1000.0f / (float)ms), m->pwm_hz);
+    esp_foc_sleep_ms(ms);
+    m->dth = 0;
+    esp_foc_critical_enter();
+    m->meas_on = false;
+    const q16_t th_m_acc = m->th_m_acc;
+    esp_foc_critical_leave();
+    return q16_to_float(th_m_acc) * (float)m->park_pp / ESP_FOC_TWO_PI_F;
+}
+
+/* th_off that puts the encoder's θe at the well on the field angle that held
+ * the rotor there, for the pole count Park runs on. */
+static q16_t well_offset(const mid_t *m, const mid_well_t *w)
+{
+    const int pp_delta = (int)m->park_pp - m->cfg.pole_pairs;
+    const q16_t theta_e =
+        q16_wrap_pi(q16_add(w->theta_e, (q16_t)((int64_t)w->theta_m * (int64_t)pp_delta)));
+    return q16_wrap_pi(q16_sub(w->theta_ol, theta_e));
+}
+
+static bool travel_ok(float turns)
+{
+    return (turns >= MID_ALIGN_TRAVEL_MIN) && (turns <= MID_ALIGN_TRAVEL_MAX);
+}
+
+/*
+ * Open loop on Id: where the encoder reads the rotor the field holds on
+ * θe = 0 is the frame the sensored stages spin on. An incremental count
+ * restarts anywhere after a boot, and one that drops edges has drifted by
+ * every turn spun since it was zeroed. The current doubles until the rotor
+ * follows both sweeps; travel of the wrong sign is a reversed encoder, which
+ * more current does not fix.
+ */
+static esp_err_t align_well(mid_t *m, uint8_t pass, float i_max)
+{
+    float i_a = fminf(m->cfg.sensored.iq_dir_a, i_max);
+    m->hold_on = false;
+    m->iq_ref = 0;
+    m->on_rotor = false;
+    for (uint8_t attempt = 0; attempt < MID_AMP_TRIES; attempt++) {
+        m->id_ref = q16_from_float(i_a);
+        esp_foc_sleep_ms(MID_ALIGN_PULL_MS);
+        const float back = sweep_field(m, -1.0f, MID_ALIGN_SWEEP_MS);
+        const float fwd = sweep_field(m, 1.0f, MID_ALIGN_SWEEP_MS);
+        const bool still = wait_still(m);
+        esp_foc_rotor_state_t snap;
+        esp_foc_rotor_sensor_snapshot(m->rotor, &snap);
+        const mid_well_t w = {
+            .theta_e = snap.theta_e,
+            .theta_m = snap.theta_m,
+            .theta_ol = m->theta_ol,
+        };
+        const bool followed = travel_ok(-back) && travel_ok(fwd) && still;
+        emit(m, ESP_FOC_MOTOR_ID_EV_ALIGN, pass, attempt,
+             followed ? ESP_OK : ESP_ERR_INVALID_RESPONSE, -q16_to_float(well_offset(m, &w)),
+             back, fwd, i_a, NULL);
+        if (aborted(m)) {
+            return ESP_ERR_INVALID_STATE;
+        }
+        if (followed) {
+            m->well = w;
+            return ESP_OK;
+        }
+        if ((travel_ok(back) && travel_ok(-fwd)) || (i_a >= i_max)) {
+            break;
+        }
+        i_a = fminf(2.0f * i_a, i_max);
+    }
+    return ESP_ERR_INVALID_RESPONSE;
+}
+
+/* Park at rel from the well; out keeps it on the caller's encoder frame. */
+static void park_set(mid_t *m, esp_foc_motor_id_result_t *out, float rel, float lead_s)
+{
+    const q16_t well = well_offset(m, &m->well);
+    const q16_t off = q16_wrap_pi(q16_add(well, q16_from_float(rel)));
+    esp_foc_critical_enter();
+    m->th_off = off;
+    m->tau_q32 = (int32_t)lrintf(lead_s * (float)ESP_FOC_Q32_ONE);
+    esp_foc_critical_leave();
+    out->park_offset_rad = q16_to_float(off);
+    out->park_lead_s = lead_s;
+    out->well_theta_e_rad = -q16_to_float(well);
+}
+
+static float park_rel(const esp_foc_motor_id_result_t *out)
+{
+    return q16_to_float(q16_wrap_pi(q16_from_float(out->park_offset_rad + out->well_theta_e_rad)));
+}
+
 static void mech_set_idq(void *ctx, q16_t id, q16_t iq)
 {
     mid_t *m = (mid_t *)ctx;
@@ -1153,21 +1274,16 @@ static esp_err_t angle_compensate(mid_t *m, esp_foc_motor_id_result_t *out, floa
         if (!angle_pass(m, pass, out, &d0, &tau, &rms, psi_out)) {
             return ESP_ERR_INVALID_STATE;
         }
-        const float d0_tot = out->park_offset_rad + d0;
+        const float rel = park_rel(out) + d0;
         const float tau_tot = out->park_lead_s + tau;
-        const bool ok = (fabsf(d0_tot) <= m->cfg.sensored.d0_max_rad) &&
+        const bool ok = (fabsf(rel) <= m->cfg.sensored.d0_max_rad) &&
                         (fabsf(tau_tot) <= m->cfg.sensored.tau_max_s);
         emit(m, ESP_FOC_MOTOR_ID_EV_ANGLE_FIT, pass, 0,
-             ok ? ESP_OK : ESP_ERR_INVALID_RESPONSE, d0_tot, tau_tot, rms, *psi_out, NULL);
+             ok ? ESP_OK : ESP_ERR_INVALID_RESPONSE, rel, tau_tot, rms, *psi_out, NULL);
         if (!ok) {
             break;
         }
-        esp_foc_critical_enter();
-        m->th_off = q16_from_float(d0_tot);
-        m->tau_q32 = (int32_t)lrintf(tau_tot * (float)ESP_FOC_Q32_ONE);
-        esp_foc_critical_leave();
-        out->park_offset_rad = d0_tot;
-        out->park_lead_s = tau_tot;
+        park_set(m, out, rel, tau_tot);
         out->park_fit_rms_rad = rms;
         out->valid_mask |= ESP_FOC_MOTOR_ID_VALID_PARK;
     }
@@ -1198,7 +1314,6 @@ static esp_err_t sensored_stages(mid_t *m, esp_foc_motor_id_result_t *out)
     }
     m->th_off = 0;
     m->tau_q32 = 0;
-    m->on_rotor = true;
     m->run = true;
     float i_max = sc->iq_dir_a;
     if (sc->i_max_a > i_max) {
@@ -1210,6 +1325,13 @@ static esp_err_t sensored_stages(mid_t *m, esp_foc_motor_id_result_t *out)
             i_max = lim;
         }
     }
+    err = align_well(m, 0, i_max);
+    if (err != ESP_OK) {
+        return err;
+    }
+    m->th_off = well_offset(m, &m->well);
+    m->id_ref = 0;
+    m->on_rotor = true;
     float i_dir = sc->iq_dir_a;
     bool moved = false;
     const unsigned pp0 = m->park_pp;
@@ -1237,7 +1359,8 @@ static esp_err_t sensored_stages(mid_t *m, esp_foc_motor_id_result_t *out)
             }
             m->park_pp = pp_search[p];
             for (unsigned k = 0; k < sizeof(offset_search) / sizeof(offset_search[0]); k++) {
-                m->th_off = q16_from_float(offset_search[k]);
+                m->th_off = q16_wrap_pi(
+                    q16_add(well_offset(m, &m->well), q16_from_float(offset_search[k])));
                 if (!ramp_iq(m, 0.0f, i_dir, sc->dir_ramp_ms)) {
                     return ESP_ERR_INVALID_STATE;
                 }
@@ -1256,6 +1379,7 @@ static esp_err_t sensored_stages(mid_t *m, esp_foc_motor_id_result_t *out)
                 }
                 if (moved_now) {
                     moved = true;
+                    m->dir_rel = offset_search[k];
                     break;
                 }
                 if (!ramp_iq(m, i_dir, 0.0f, sc->dir_ramp_ms / 2u)) {
@@ -1280,7 +1404,7 @@ static esp_err_t sensored_stages(mid_t *m, esp_foc_motor_id_result_t *out)
     if (!moved) {
         return ESP_ERR_INVALID_RESPONSE;
     }
-    out->park_offset_rad = q16_to_float(m->th_off);
+    park_set(m, out, m->dir_rel, 0.0f);
     out->pole_pairs = (int)m->park_pp;
     out->valid_mask |= ESP_FOC_MOTOR_ID_VALID_DIR;
     const float dir_fe_hz = out->dir_fm_hz * (float)m->cfg.pole_pairs;
@@ -1321,12 +1445,32 @@ static esp_err_t sensored_stages(mid_t *m, esp_foc_motor_id_result_t *out)
             out->valid_mask |= ESP_FOC_MOTOR_ID_VALID_PSI_F;
         }
         if ((out->valid_mask & ESP_FOC_MOTOR_ID_VALID_PARK) != 0u) {
-            /* K scales with cos(Park error); the raw-angle K is not the plant. */
-            err = mech_stage(m, 1, out, &k);
-            if (err != ESP_OK) {
+            /* A count that drops edges drifted over the probe's turns: the
+             * fitted offset is carried over to a well found again. */
+            const float rel = park_rel(out);
+            const q16_t well0 = well_offset(m, &m->well);
+            err = align_well(m, 1, i_max);
+            if ((err == ESP_OK) &&
+                (fabsf(q16_to_float(q16_angle_delta(well0, well_offset(m, &m->well)))) >
+                 MID_WELL_DRIFT_MAX)) {
+                err = ESP_ERR_INVALID_RESPONSE;
+            }
+            if (err == ESP_OK) {
+                park_set(m, out, rel, out->park_lead_s);
+                m->id_ref = 0;
+                m->on_rotor = true;
+                /* K scales with cos(Park error); the raw-angle K is not the plant. */
+                err = mech_stage(m, 1, out, &k);
+            }
+            if (err == ESP_ERR_INVALID_STATE) {
                 return err;
             }
-            if (k > 0.0f) {
+            if (err != ESP_OK) {
+                m->iq_ref = 0;
+                park_set(m, out, m->dir_rel, 0.0f);
+                out->park_fit_rms_rad = 0.0f;
+                out->valid_mask &= ~ESP_FOC_MOTOR_ID_VALID_PARK;
+            } else if (k > 0.0f) {
                 out->k_rad_s2_per_a = k;
                 out->valid_mask |= ESP_FOC_MOTOR_ID_VALID_K;
             }
