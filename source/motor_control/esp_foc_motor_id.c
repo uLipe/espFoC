@@ -60,9 +60,23 @@ static const char *TAG = "motor_id";
 #define MID_ALIGN_TRAVEL_MIN 0.7f
 #define MID_ALIGN_TRAVEL_MAX 1.3f
 #define MID_ANGLE_PTS 8
+/*
+ * A probe point settles once ω_e stays within MID_SETTLE_TOL of the reference
+ * for MID_SETTLE_CALM_MS, and is left out of the fit if its mean misses by
+ * more than MID_TRACK_TOL: a shaft that stalled or rides the iq rail is not
+ * at the speed the error is fitted against.
+ */
+#define MID_SETTLE_TOL 0.05f
+#define MID_SETTLE_CALM_MS 200u
+#define MID_TRACK_TOL 0.25f
+#define MID_ANGLE_MIN_PTS 4
+/* Fits that held left 0.006..0.02 rad; a probe that stalled left ~1 rad. */
+#define MID_FIT_RMS_MAX 0.15f
 /* Wells repeat to a few degrees on a count that keeps every edge. Past this
  * the frame moved under the probe, and its fit describes no frame at all. */
 #define MID_WELL_DRIFT_MAX 0.2f
+/* Share of i_max_a the reference ramp's acceleration may take. */
+#define MID_RAMP_IQ_FRAC 0.25f
 /*
  * Ripple sums are of the deviation from the first sample of the window,
  * shifted down before squaring: a window drifting to a stop at ~300 Hz elec
@@ -585,9 +599,9 @@ void esp_foc_motor_id_default_config(esp_foc_motor_id_config_t *cfg)
     cfg->sensored.angle_comp = true;
 #endif
     cfg->sensored.probe_base_hz = 80;
-    cfg->sensored.probe_step_ms = 10u;
+    cfg->sensored.probe_step_ms = 2u;
     cfg->sensored.probe_settle_ms = 1200u;
-    cfg->sensored.probe_avg_ms = 500u;
+    cfg->sensored.probe_avg_ms = 300u;
     cfg->sensored.d0_max_rad = 60.0f * ESP_FOC_TWO_PI_F / 360.0f;
     cfg->sensored.tau_max_s = 2e-3f;
     cfg->sensored.pwm_delay_ts = 1.5f;
@@ -1200,13 +1214,34 @@ static bool meas_dq(mid_t *m, const esp_foc_motor_id_result_t *out, mid_dq_t *d)
     return true;
 }
 
+/* Waits for the speed to hold on w_ref, at most probe_settle_ms: a shaft that
+ * cannot follow spends the cap and is dropped by its tracking check. */
+static bool settle_speed(mid_t *m, float w_ref)
+{
+    const float tol = MID_SETTLE_TOL * fabsf(w_ref);
+    uint32_t calm = 0;
+    for (uint32_t t = 0; t < m->cfg.sensored.probe_settle_ms; t += MID_DT_MS) {
+        esp_foc_sleep_ms(MID_DT_MS);
+        if (aborted(m)) {
+            return false;
+        }
+        calm = (fabsf(q16_to_float(m->w_e) - w_ref) <= tol) ? calm + MID_DT_MS : 0u;
+        if (calm >= MID_SETTLE_CALM_MS) {
+            break;
+        }
+    }
+    return true;
+}
+
 /*
  * One pass over ±{1..4}·probe_base_hz under the speed hold, then a
- * least-squares fit e = d0 + tau·ω. The top point stays clear of the iq
- * rail an uncompensated d0 reaches near 300 Hz elec on a small outrunner.
+ * least-squares fit e = d0 + tau·ω over the points that tracked. The top
+ * point stays clear of the iq rail an uncompensated d0 reaches near 300 Hz
+ * elec on a small outrunner. ESP_ERR_INVALID_RESPONSE: too few points, or
+ * none on one side, to fit; ESP_ERR_INVALID_STATE: aborted.
  */
-static bool angle_pass(mid_t *m, uint8_t pass, const esp_foc_motor_id_result_t *out,
-                       float *d0_out, float *tau_out, float *rms_out, float *psi_out)
+static esp_err_t angle_pass(mid_t *m, uint8_t pass, const esp_foc_motor_id_result_t *out,
+                            float *d0_out, float *tau_out, float *rms_out, float *psi_out)
 {
     const int base = m->cfg.sensored.probe_base_hz;
     const int pts[MID_ANGLE_PTS] = { base, 2 * base, 3 * base, 4 * base,
@@ -1214,70 +1249,94 @@ static bool angle_pass(mid_t *m, uint8_t pass, const esp_foc_motor_id_result_t *
     float w[MID_ANGLE_PTS];
     float e[MID_ANGLE_PTS];
     float psi_sum = 0.0f;
+    int n = 0;
+    bool fwd = false;
+    bool rev = false;
     int f_now = 0;
     for (int i = 0; i < MID_ANGLE_PTS; i++) {
         if (!ramp_wref(m, f_now, pts[i])) {
-            return false;
+            return ESP_ERR_INVALID_STATE;
         }
         f_now = pts[i];
-        esp_foc_sleep_ms(m->cfg.sensored.probe_settle_ms);
+        const float w_ref = ESP_FOC_TWO_PI_F * (float)pts[i];
         mid_dq_t d;
-        if (aborted(m) || !meas_dq(m, out, &d)) {
-            return false;
+        if (!settle_speed(m, w_ref) || aborted(m) || !meas_dq(m, out, &d)) {
+            return ESP_ERR_INVALID_STATE;
         }
-        w[i] = d.w;
-        e[i] = d.park_err;
+        const bool tracked = fabsf(d.w - w_ref) <= (MID_TRACK_TOL * fabsf(w_ref));
+        emit(m, ESP_FOC_MOTOR_ID_EV_ANGLE_POINT, pass, 0,
+             tracked ? ESP_OK : ESP_ERR_INVALID_RESPONSE, d.w / ESP_FOC_TWO_PI_F, d.park_err,
+             d.psi, d.iq, NULL);
+        if (!tracked) {
+            /* The larger points of this sign ask more of a shaft already behind. */
+            if (pts[i] < 0) {
+                break;
+            }
+            i = (MID_ANGLE_PTS / 2) - 1;
+            continue;
+        }
+        w[n] = d.w;
+        e[n] = d.park_err;
         psi_sum += d.psi;
-        emit(m, ESP_FOC_MOTOR_ID_EV_ANGLE_POINT, pass, 0, ESP_OK, d.w / ESP_FOC_TWO_PI_F,
-             d.park_err, d.psi, d.iq, NULL);
+        fwd |= pts[i] > 0;
+        rev |= pts[i] < 0;
+        n++;
     }
     if (!ramp_wref(m, f_now, 0)) {
-        return false;
+        return ESP_ERR_INVALID_STATE;
+    }
+    if (n > 0) {
+        *psi_out = psi_sum / (float)n;
+    }
+    if ((n < MID_ANGLE_MIN_PTS) || !fwd || !rev) {
+        return ESP_ERR_INVALID_RESPONSE;
     }
 
     float wm = 0.0f;
     float em = 0.0f;
-    for (int i = 0; i < MID_ANGLE_PTS; i++) {
+    for (int i = 0; i < n; i++) {
         wm += w[i];
         em += e[i];
     }
-    wm /= (float)MID_ANGLE_PTS;
-    em /= (float)MID_ANGLE_PTS;
+    wm /= (float)n;
+    em /= (float)n;
     float sww = 0.0f;
     float swe = 0.0f;
-    for (int i = 0; i < MID_ANGLE_PTS; i++) {
+    for (int i = 0; i < n; i++) {
         sww += (w[i] - wm) * (w[i] - wm);
         swe += (w[i] - wm) * (e[i] - em);
     }
     const float tau = (sww > 0.0f) ? (swe / sww) : 0.0f;
     const float d0 = em - (tau * wm);
     float sres = 0.0f;
-    for (int i = 0; i < MID_ANGLE_PTS; i++) {
+    for (int i = 0; i < n; i++) {
         const float res = e[i] - (d0 + (tau * w[i]));
         sres += res * res;
     }
     *d0_out = d0;
     *tau_out = tau;
-    *rms_out = sqrtf(sres / (float)MID_ANGLE_PTS);
-    *psi_out = psi_sum / (float)MID_ANGLE_PTS;
-    return true;
+    *rms_out = sqrtf(sres / (float)n);
+    return ESP_OK;
 }
 
 /* Two passes: the first fits the raw encoder frame, the second reads the
- * residual on the compensated one and folds it in. */
+ * residual on the compensated one and folds it in. A refused pass ends the
+ * probe and keeps what applied before it. */
 static esp_err_t angle_compensate(mid_t *m, esp_foc_motor_id_result_t *out, float *psi_out)
 {
     for (uint8_t pass = 0; pass < 2u; pass++) {
-        float d0 = 0.0f;
-        float tau = 0.0f;
-        float rms = 0.0f;
-        if (!angle_pass(m, pass, out, &d0, &tau, &rms, psi_out)) {
-            return ESP_ERR_INVALID_STATE;
+        float d0 = NAN;
+        float tau = NAN;
+        float rms = NAN;
+        const esp_err_t err = angle_pass(m, pass, out, &d0, &tau, &rms, psi_out);
+        if (err == ESP_ERR_INVALID_STATE) {
+            return err;
         }
         const float rel = park_rel(out) + d0;
         const float tau_tot = out->park_lead_s + tau;
-        const bool ok = (fabsf(rel) <= m->cfg.sensored.d0_max_rad) &&
-                        (fabsf(tau_tot) <= m->cfg.sensored.tau_max_s);
+        const bool ok = (err == ESP_OK) && (fabsf(rel) <= m->cfg.sensored.d0_max_rad) &&
+                        (fabsf(tau_tot) <= m->cfg.sensored.tau_max_s) &&
+                        (rms <= MID_FIT_RMS_MAX);
         emit(m, ESP_FOC_MOTOR_ID_EV_ANGLE_FIT, pass, 0,
              ok ? ESP_OK : ESP_ERR_INVALID_RESPONSE, rel, tau_tot, rms, *psi_out, NULL);
         if (!ok) {
@@ -1427,9 +1486,17 @@ static esp_err_t sensored_stages(mid_t *m, esp_foc_motor_id_result_t *out)
         const float psi_hint =
             ((out->valid_mask & ESP_FOC_MOTOR_ID_VALID_PSI_F) != 0u) ? out->psi_f_wb : 0.0f;
         const float ripple = measure_ripple(m);
-        err = hold_design(m, (k > 0.0f) ? k : sc->k_fallback, psi_hint, ripple);
+        const float k_hold = (k > 0.0f) ? k : sc->k_fallback;
+        err = hold_design(m, k_hold, psi_hint, ripple);
         if (err != ESP_OK) {
             return err;
+        }
+        const float accel = MID_RAMP_IQ_FRAC * sc->i_max_a * k_hold;
+        if (accel > 0.0f) {
+            const uint32_t step_ms = (uint32_t)ceilf(ESP_FOC_TWO_PI_F * 1000.0f / accel);
+            if (step_ms > sc->probe_step_ms) {
+                m->cfg.sensored.probe_step_ms = step_ms;
+            }
         }
         hold_arm(m);
         float psi_probe = 0.0f;

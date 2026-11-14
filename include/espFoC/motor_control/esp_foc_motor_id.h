@@ -179,11 +179,13 @@ typedef enum {
     /** Speed hold designed for the angle probe; v[0] feedback sigma rad/s,
      *  v[1] bw Hz, v[2] Kp A/(rad/s), v[3] Ki. */
     ESP_FOC_MOTOR_ID_EV_HOLD,
-    /** @c pass, v[0] ω_e Hz, v[1] Park error rad, v[2] psi Wb, v[3] iq A. */
+    /** @c pass, @c err (ESP_OK fitted, ESP_ERR_INVALID_RESPONSE dropped: the
+     *  speed missed the reference); v[0] ω_e Hz, v[1] Park error rad,
+     *  v[2] psi Wb, v[3] iq A. */
     ESP_FOC_MOTOR_ID_EV_ANGLE_POINT,
     /** @c pass, @c err (ESP_OK applied, ESP_ERR_INVALID_RESPONSE refused);
      *  v[0] d0 rad from the well, v[1] tau s, v[2] fit rms rad (this pass),
-     *  v[3] psi Wb. */
+     *  v[3] psi Wb. NAN fit values: too few points tracked to fit. */
     ESP_FOC_MOTOR_ID_EV_ANGLE_FIT,
     /** @c pass 0 before the direction check / 1 before the compensated
      *  mechanical pass, @c attempt, @c err; v[0] well_theta_e_rad, v[1] and
@@ -258,7 +260,10 @@ typedef struct {
     bool angle_comp;
     /** Probe points are ±{1,2,3,4}·this, electrical Hz. */
     int probe_base_hz;
+    /** ms per electrical Hz of the reference ramp, at least: raised so the
+     *  acceleration takes no more than a quarter of i_max_a on the hold's K. */
     uint32_t probe_step_ms;
+    /** Most a point waits for the speed to settle on its reference. */
     uint32_t probe_settle_ms;
     uint32_t probe_avg_ms;
     float d0_max_rad;
