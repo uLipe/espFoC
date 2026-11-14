@@ -691,6 +691,9 @@ static esp_err_t discover_phases(void)
  * only moves forward.
  * ------------------------------------------------------------------------- */
 static uint8_t ident_percent;
+static float first_well;
+
+static float wrap_pi(float angle);
 
 static void on_motor_id_event(void *context, const esp_foc_motor_id_event_t *event)
 {
@@ -743,6 +746,21 @@ static void on_motor_id_event(void *context, const esp_foc_motor_id_event_t *eve
         log_line("fit %u: d0 %+.3f rad tau %+.0f us rms %.3f %s", (unsigned)event->pass,
                  (double)event->v[0], (double)(event->v[1] * 1.0e6f), (double)event->v[2],
                  (event->err == ESP_OK) ? "ok" : "refused");
+        break;
+    case ESP_FOC_MOTOR_ID_EV_ALIGN:
+        log_line("align %u: well %+4.0f deg el, rev %+.2f/%+.2f at %.2f A %s",
+                 (unsigned)event->pass, (double)(event->v[0] * DEG_PER_RAD), (double)event->v[1],
+                 (double)event->v[2], (double)event->v[3], (event->err == ESP_OK) ? "ok" : "no");
+        if (event->err != ESP_OK) {
+            break;
+        }
+        if (event->pass == 0u) {
+            first_well = event->v[0];
+        } else {
+            /* Both wells are the same theta_e = 0: what is left is counts lost. */
+            log_line("align: count slipped %+.0f deg el since align 0",
+                     (double)(wrap_pi(event->v[0] - first_well) * DEG_PER_RAD));
+        }
         break;
     default:
         break;
@@ -1177,12 +1195,25 @@ static esp_err_t identify_motor(void)
     id_config.pole_pairs = POLE_PAIRS;
     id_config.vdc = DC_LINK_VOLTS;
     id_config.on_event = on_motor_id_event;
+    /* The mechanical stages must beat friction and cogging the way the
+     * controller will, under the same ceiling. */
+    id_config.sensored.i_max_a = (float)CONFIG_ESP_FOC_SD_I_MAX_MA * 1.0e-3f;
     esp_err_t err = esp_foc_motor_id_run(inverter, encoder, &id_config, &record.plant);
     if (err != ESP_OK) {
         log_line("ident: failed at '%s' (%s)",
                  esp_foc_motor_id_phase_name(record.plant.failed_at), esp_err_to_name(err));
         return err;
     }
+#ifdef CONFIG_EXAMPLE_ROTOR_SENSOR_QUADRATURE
+    /* Every start zeroes the count on the well, so Park is kept from there. */
+    record.plant.park_offset_rad =
+        wrap_pi(record.plant.park_offset_rad + record.plant.well_theta_e_rad);
+    record.plant.well_theta_e_rad = 0.0f;
+#endif
+    log_line("ident: park %+.1f deg el lead %.0f us%s",
+             (double)(record.plant.park_offset_rad * DEG_PER_RAD),
+             (double)(record.plant.park_lead_s * 1.0e6f),
+             ((record.plant.valid_mask & ESP_FOC_MOTOR_ID_VALID_PARK) != 0u) ? "" : " (not fitted)");
     /* The speed loop under position and speed modes is designed from K. */
     if ((record.plant.valid_mask & ESP_FOC_MOTOR_ID_VALID_K) == 0u) {
         log_line("ident: acceleration per amp not measured");
